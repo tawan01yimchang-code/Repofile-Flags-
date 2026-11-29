@@ -19,21 +19,26 @@ jobs:
         with:
           gradle-version: 8.7
 
-      - name: Write Gradle config files
+      - name: Write whole project (no other files needed)
         run: |
-          cat > settings.gradle.kts <<'EOF'
+          cat > settings.gradle.kts <<'EOF_FILE'
           pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
           dependencyResolutionManagement { repositories { google(); mavenCentral() } }
           rootProject.name = "SpeakerEQ"
           include(":app")
-          EOF
-          cat > build.gradle.kts <<'EOF'
+          EOF_FILE
+          cat > build.gradle.kts <<'EOF_FILE'
           plugins {
               id("com.android.application") version "8.5.2" apply false
               id("org.jetbrains.kotlin.android") version "1.9.24" apply false
           }
-          EOF
-          cat > app/build.gradle.kts <<'EOF'
+          EOF_FILE
+          cat > gradle.properties <<'EOF_FILE'
+          org.gradle.jvmargs=-Xmx2g
+          android.nonTransitiveRClass=true
+          EOF_FILE
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF_FILE'
           plugins {
               id("com.android.application")
               id("org.jetbrains.kotlin.android")
@@ -54,10 +59,323 @@ jobs:
               }
               kotlinOptions { jvmTarget = "17" }
           }
-          EOF
+          EOF_FILE
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
-      - name: Show files (for debugging)
-        run: ls -R app | head -50
+              <application
+                  android:allowBackup="true"
+                  android:icon="@android:drawable/ic_lock_silent_mode_off"
+                  android:label="@string/app_name"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".EqService"
+                      android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property
+                          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="Keeps system audio equalizer effects alive" />
+                  </service>
+
+                  <receiver android:name=".BootReceiver" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED" />
+                      </intent-filter>
+                  </receiver>
+              </application>
+          </manifest>
+          EOF_FILE
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml <<'EOF_FILE'
+          <resources><string name="app_name">Speaker EQ</string></resources>
+          EOF_FILE
+          mkdir -p app/src/main/java/com/example/speakereq
+          cat > app/src/main/java/com/example/speakereq/EqEngine.kt <<'EOF_FILE'
+          package com.example.speakereq
+
+          import android.media.audiofx.BassBoost
+          import android.media.audiofx.DynamicsProcessing
+          import android.media.audiofx.Equalizer
+          import kotlin.math.ln
+          import kotlin.math.sqrt
+
+          object Bands {
+              val FREQS = floatArrayOf(31f, 62f, 125f, 250f, 500f, 1000f, 2000f, 4000f, 8000f, 16000f)
+              const val COUNT = 10
+              const val MAX_DB = 12
+          }
+
+          /** EQ 10 แบนด์ (DynamicsProcessing) + BassBoost; fallback เป็น Equalizer ของระบบ */
+          class EqEngine {
+              private var dp: DynamicsProcessing? = null
+              private var eq: Equalizer? = null
+              private var bb: BassBoost? = null
+
+              fun start() {
+                  release()
+                  try {
+                      val cfg = DynamicsProcessing.Config.Builder(
+                          DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
+                          2, true, Bands.COUNT, false, 0, false, 0, true
+                      ).build()
+                      val d = DynamicsProcessing(0, 0, cfg)
+                      val lim = DynamicsProcessing.Limiter(true, true, 0, 1f, 60f, 10f, -2f, 0f)
+                      for (ch in 0..1) d.setLimiterByChannelIndex(ch, lim)
+                      d.enabled = true
+                      dp = d
+                  } catch (e: Throwable) {
+                      dp = null
+                      try { eq = Equalizer(0, 0).also { it.enabled = true } } catch (_: Throwable) { eq = null }
+                  }
+                  try { bb = BassBoost(0, 0).also { it.enabled = true } } catch (_: Throwable) { bb = null }
+              }
+
+              fun apply(gains: FloatArray, bass: Int) {
+                  // bass 0..1000 -> เพิ่มเกนช่วงเสียงต่ำเป็นพิเศษ
+                  val extra = bass / 1000f * 6f
+                  val boost = floatArrayOf(1f, 0.9f, 0.6f)
+                  val g = FloatArray(Bands.COUNT) { i ->
+                      (gains[i] + if (i < 3) extra * boost[i] else 0f).coerceIn(-15f, 15f)
+                  }
+                  dp?.let { d ->
+                      for (ch in 0..1) for (b in 0 until Bands.COUNT) {
+                          val cutoff = if (b == Bands.COUNT - 1) 20000f else Bands.FREQS[b] * sqrt(2f)
+                          d.setPreEqBandByChannelIndex(ch, b, DynamicsProcessing.EqBand(true, cutoff, g[b]))
+                      }
+                  }
+                  eq?.let { e ->
+                      val range = e.bandLevelRange
+                      for (i in 0 until e.numberOfBands) {
+                          val hz = e.getCenterFreq(i.toShort()) / 1000f
+                          val db = interpolate(g, hz)
+                          e.setBandLevel(i.toShort(), (db * 100).toInt().coerceIn(range[0].toInt(), range[1].toInt()).toShort())
+                      }
+                  }
+                  try { bb?.setStrength(bass.coerceIn(0, 1000).toShort()) } catch (_: Throwable) {}
+              }
+
+              private fun interpolate(g: FloatArray, hz: Float): Float {
+                  if (hz <= Bands.FREQS.first()) return g.first()
+                  if (hz >= Bands.FREQS.last()) return g.last()
+                  for (i in 0 until Bands.COUNT - 1) {
+                      val a = Bands.FREQS[i]; val b = Bands.FREQS[i + 1]
+                      if (hz in a..b) {
+                          val t = (ln(hz) - ln(a)) / (ln(b) - ln(a))
+                          return g[i] + (g[i + 1] - g[i]) * t
+                      }
+                  }
+                  return 0f
+              }
+
+              fun release() {
+                  try { dp?.release() } catch (_: Throwable) {}
+                  try { eq?.release() } catch (_: Throwable) {}
+                  try { bb?.release() } catch (_: Throwable) {}
+                  dp = null; eq = null; bb = null
+              }
+          }
+          EOF_FILE
+          mkdir -p app/src/main/java/com/example/speakereq
+          cat > app/src/main/java/com/example/speakereq/EqService.kt <<'EOF_FILE'
+          package com.example.speakereq
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Intent
+          import android.os.IBinder
+
+          class EqService : Service() {
+              private val engine = EqEngine()
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel("eq", "Equalizer", NotificationManager.IMPORTANCE_LOW))
+                  val pi = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+                  val n = Notification.Builder(this, "eq")
+                      .setContentTitle("Speaker EQ ทำงานอยู่")
+                      .setSmallIcon(android.R.drawable.ic_media_play)
+                      .setContentIntent(pi)
+                      .setOngoing(true)
+                      .build()
+                  startForeground(1, n)
+
+                  if (intent?.action != ACTION_APPLY || !started) {
+                      engine.start(); started = true
+                  }
+                  val p = getSharedPreferences("eq", MODE_PRIVATE)
+                  val gains = FloatArray(Bands.COUNT) { p.getFloat("g$it", 0f) }
+                  engine.apply(gains, p.getInt("bass", 0))
+                  return START_STICKY
+              }
+
+              override fun onDestroy() {
+                  engine.release(); started = false
+                  super.onDestroy()
+              }
+
+              companion object {
+                  const val ACTION_APPLY = "com.example.speakereq.APPLY"
+                  @Volatile var started = false
+              }
+          }
+          EOF_FILE
+          mkdir -p app/src/main/java/com/example/speakereq
+          cat > app/src/main/java/com/example/speakereq/BootReceiver.kt <<'EOF_FILE'
+          package com.example.speakereq
+
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+
+          class BootReceiver : BroadcastReceiver() {
+              override fun onReceive(ctx: Context, intent: Intent) {
+                  if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
+                  val p = ctx.getSharedPreferences("eq", Context.MODE_PRIVATE)
+                  if (p.getBoolean("boot", false) && p.getBoolean("enabled", false)) {
+                      ctx.startForegroundService(Intent(ctx, EqService::class.java))
+                  }
+              }
+          }
+          EOF_FILE
+          mkdir -p app/src/main/java/com/example/speakereq
+          cat > app/src/main/java/com/example/speakereq/MainActivity.kt <<'EOF_FILE'
+          package com.example.speakereq
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.content.SharedPreferences
+          import android.graphics.Color
+          import android.os.Build
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.view.View
+          import android.widget.*
+
+          class MainActivity : Activity() {
+              private lateinit var p: SharedPreferences
+              private val seekBars = ArrayList<SeekBar>()
+              private val labels = ArrayList<TextView>()
+              private lateinit var bassBar: SeekBar
+              private lateinit var bassLabel: TextView
+              private lateinit var enableSw: Switch
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  p = getSharedPreferences("eq", Context.MODE_PRIVATE)
+                  if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(20), dp(24), dp(20), dp(24))
+                  }
+                  val title = TextView(this).apply { text = "Speaker Equalizer"; textSize = 24f; setTextColor(Color.BLACK) }
+                  root.addView(title)
+
+                  enableSw = Switch(this).apply {
+                      text = "เปิดใช้งาน Equalizer"; textSize = 16f
+                      isChecked = p.getBoolean("enabled", false)
+                      setOnCheckedChangeListener { _, on ->
+                          p.edit().putBoolean("enabled", on).apply()
+                          if (on) push() else stopService(Intent(this@MainActivity, EqService::class.java))
+                      }
+                  }
+                  root.addView(enableSw, lp(top = 16))
+
+                  val bootSw = Switch(this).apply {
+                      text = "เปิดอัตโนมัติหลังรีสตาร์ทเครื่อง"; textSize = 16f
+                      isChecked = p.getBoolean("boot", false)
+                      setOnCheckedChangeListener { _, on -> p.edit().putBoolean("boot", on).apply() }
+                  }
+                  root.addView(bootSw, lp(top = 8))
+
+                  // Bass boost
+                  bassLabel = TextView(this).apply { textSize = 16f; setTextColor(Color.BLACK) }
+                  bassBar = SeekBar(this).apply {
+                      max = 1000; progress = p.getInt("bass", 0)
+                      setOnSeekBarChangeListener(listener { _, v, user ->
+                          if (user) { p.edit().putInt("bass", v).apply(); push() }
+                          bassLabel.text = "Bass Boost: ${v / 10}%"
+                      })
+                  }
+                  bassLabel.text = "Bass Boost: ${bassBar.progress / 10}%"
+                  root.addView(bassLabel, lp(top = 20)); root.addView(bassBar)
+
+                  // 10 bands
+                  val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  for (i in 0 until Bands.COUNT) {
+                      val lb = TextView(this).apply { textSize = 15f; setTextColor(Color.DKGRAY) }
+                      val sb = SeekBar(this).apply {
+                          max = Bands.MAX_DB * 2
+                          progress = (p.getFloat("g$i", 0f) + Bands.MAX_DB).toInt()
+                          setOnSeekBarChangeListener(listener { _, v, user ->
+                              val db = v - Bands.MAX_DB
+                              if (user) { p.edit().putFloat("g$i", db.toFloat()).apply(); push() }
+                              lb.text = freqText(i) + "   " + (if (db > 0) "+$db" else "$db") + " dB"
+                          })
+                      }
+                      lb.text = freqText(i) + "   " + (sb.progress - Bands.MAX_DB) + " dB"
+                      labels.add(lb); seekBars.add(sb)
+                      list.addView(lb, lp(top = 14)); list.addView(sb)
+                  }
+                  val reset = Button(this).apply {
+                      text = "รีเซ็ต"
+                      setOnClickListener {
+                          val e = p.edit()
+                          for (i in 0 until Bands.COUNT) { e.putFloat("g$i", 0f); seekBars[i].progress = Bands.MAX_DB }
+                          e.putInt("bass", 0).apply(); bassBar.progress = 0; push()
+                      }
+                  }
+                  list.addView(reset, lp(top = 24))
+
+                  val sv = ScrollView(this).apply { addView(list) }
+                  root.addView(sv, LinearLayout.LayoutParams(-1, 0, 1f))
+                  setContentView(root)
+                  if (enableSw.isChecked) push()
+              }
+
+              private fun freqText(i: Int): String {
+                  val f = Bands.FREQS[i]
+                  return if (f >= 1000) "${(f / 1000).toInt()} kHz" else "${f.toInt()} Hz"
+              }
+
+              private fun lp(top: Int) = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(top) }
+
+              private fun push() {
+                  if (!p.getBoolean("enabled", false)) return
+                  startForegroundService(Intent(this, EqService::class.java).setAction(EqService.ACTION_APPLY))
+              }
+
+              private fun listener(f: (SeekBar, Int, Boolean) -> Unit) = object : SeekBar.OnSeekBarChangeListener {
+                  override fun onProgressChanged(s: SeekBar, v: Int, u: Boolean) = f(s, v, u)
+                  override fun onStartTrackingTouch(s: SeekBar) {}
+                  override fun onStopTrackingTouch(s: SeekBar) {}
+              }
+          }
+          EOF_FILE
 
       - name: Build debug APK
         run: gradle assembleDebug --no-daemon
