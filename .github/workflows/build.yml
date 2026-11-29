@@ -11,12 +11,21 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
+      - name: Unzip project if only a zip was uploaded
+        run: |
+          if [ -z "$(find . -name settings.gradle.kts | head -n1)" ]; then
+            z=$(find . -maxdepth 1 -name '*.zip' | head -n1)
+            if [ -n "$z" ]; then
+              mkdir -p _src
+              unzip -q "$z" -d _src
+            fi
+          fi
       - name: Find Gradle project folder
         id: p
         run: |
           f=$(find . -name settings.gradle.kts | head -n1)
           if [ -z "$f" ]; then
-            echo "ไม่พบ settings.gradle.kts ในรีโป - ยังไม่ได้อัปโหลดไฟล์โปรเจกต์"
+            echo "ไม่พบ settings.gradle.kts ในรีโปหรือใน zip"
             ls -R | head -50
             exit 1
           fi
