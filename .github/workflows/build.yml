@@ -26,23 +26,28 @@ jobs:
       - name: Accept Android licenses
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
 
-      - name: Find Gradle project folder
+      - name: Find SpeakerEQ project folder
         id: find
         run: |
-          f=$(find . -name settings.gradle.kts -not -path './.git/*' | head -n1)
-          if [ -z "$f" ]; then
-            echo "ไม่พบ settings.gradle.kts ในรีโป — ไฟล์ที่มีอยู่:"
+          dir=""
+          for f in $(find . -name settings.gradle.kts -not -path './.git/*'); do
+            if grep -q 'rootProject.name = "SpeakerEQ"' "$f"; then dir=$(dirname "$f"); break; fi
+          done
+          if [ -z "$dir" ]; then
+            echo "ไม่พบ settings.gradle.kts ของ SpeakerEQ — ไฟล์ที่มีอยู่:"
             find . -not -path './.git/*' -type f | head -50
             exit 1
           fi
-          echo "dir=$(dirname "$f")" >> "$GITHUB_OUTPUT"
+          echo "พบโปรเจกต์ที่: $dir"
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
 
       - name: Build debug APK
         working-directory: ${{ steps.find.outputs.dir }}
-        run: gradle assembleDebug --no-daemon
+        run: gradle assembleDebug --no-daemon --stacktrace
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: SpeakerEQ-debug
           path: ${{ steps.find.outputs.dir }}/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
