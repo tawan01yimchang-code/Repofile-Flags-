@@ -26,20 +26,37 @@ jobs:
       - name: Accept Android licenses
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
 
-      - name: Check project files
+      - name: Find project (folder or SpeakerEQ.zip)
+        id: find
         run: |
           echo "== ไฟล์ในรีโป =="
-          find . -not -path './.git/*' -type f | sort | head -60
-          test -f SpeakerEQ/settings.gradle.kts || { echo "ไม่พบ SpeakerEQ/settings.gradle.kts"; exit 1; }
-          test -f SpeakerEQ/app/src/main/AndroidManifest.xml || { echo "ไม่พบ SpeakerEQ/app/src/main/AndroidManifest.xml"; exit 1; }
+          find . -maxdepth 2 -not -path './.git/*' | sort | head -40
+          dir=""
+          if [ -f SpeakerEQ/settings.gradle.kts ]; then
+            dir="SpeakerEQ"
+          elif [ -f SpeakerEQ.zip ]; then
+            echo "ไม่พบโฟลเดอร์ SpeakerEQ/ — แตกจาก SpeakerEQ.zip แทน"
+            rm -rf _build && mkdir _build
+            unzip -q SpeakerEQ.zip -d _build
+            for f in $(find _build -name settings.gradle.kts); do
+              if grep -q 'rootProject.name = "SpeakerEQ"' "$f"; then dir=$(dirname "$f"); break; fi
+            done
+          fi
+          if [ -z "$dir" ]; then
+            echo "ไม่พบโปรเจกต์ (ต้องมีโฟลเดอร์ SpeakerEQ/ หรือไฟล์ SpeakerEQ.zip ที่ root)"
+            exit 1
+          fi
+          test -f "$dir/app/src/main/AndroidManifest.xml" || { echo "ไม่มี $dir/app/src/main/AndroidManifest.xml"; find "$dir" -type f | head -50; exit 1; }
+          echo "พบโปรเจกต์ที่: $dir"
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
 
       - name: Build debug APK
-        working-directory: SpeakerEQ
+        working-directory: ${{ steps.find.outputs.dir }}
         run: gradle assembleDebug --no-daemon --stacktrace
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: SpeakerEQ-debug
-          path: SpeakerEQ/app/build/outputs/apk/debug/*.apk
+          path: ${{ steps.find.outputs.dir }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
